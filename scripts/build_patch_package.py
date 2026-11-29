@@ -56,8 +56,12 @@ def assert_decrypted(archive, executable):
             position += length
 
 
+def executable(entry):
+    return entry.create_system == 3 and bool((entry.external_attr >> 16) & 0o111)
+
+
 def same_contents(base, old, target, new):
-    if old.file_size != new.file_size or old.CRC != new.CRC:
+    if old.file_size != new.file_size or old.CRC != new.CRC or executable(old) != executable(new):
         return False
     with base.open(old) as first, target.open(new) as second:
         for block in iter(lambda: first.read(1024 * 1024), b''):
@@ -104,7 +108,11 @@ def build(base_path, target_path, destination, notes='', *, telegram_release=Non
             with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED) as overlay:
                 overlay.writestr(APP + MANIFEST, json.dumps({'format': 1, 'baseSHA256': base_sha, 'remove': removed}))
                 for path in sorted(changed):
-                    with target.open(after[path]) as source, overlay.open(APP + path, 'w') as output:
+                    entry = zipfile.ZipInfo(APP + path, after[path].date_time)
+                    entry.create_system = 3
+                    entry.external_attr = (0o100755 if executable(after[path]) else 0o100644) << 16
+                    entry.compress_type = zipfile.ZIP_DEFLATED
+                    with target.open(after[path]) as source, overlay.open(entry, 'w') as output:
                         shutil.copyfileobj(source, output)
             temporary.replace(patch)
         finally:

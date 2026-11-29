@@ -75,8 +75,15 @@ def build_native(sdk):
     archive = archive.replace(signature, 'NULL, 0, (3U << 8) | 20U, 1U << 11, 0)) {')
     archive = archive.replace('zipClose(zf, NULL);\n\treturn bRet;',
                               'return zipClose(zf, NULL) == ZIP_OK && bRet;')
-    archive = archive.replace('fclose(fp);\n\tunzCloseCurrentFile(hZip);\n\treturn bRet;',
-                              'fclose(fp);\n\treturn unzCloseCurrentFile(hZip) == UNZ_OK && bRet;')
+    read_end = 'fclose(fp);\n\tunzCloseCurrentFile(hZip);\n\treturn bRet;'
+    if archive.count(read_end) != 1:
+        raise SystemExit('Could not locate zsign ZIP extraction.')
+    archive = archive.replace(read_end, '''unz_file_info64 entry{};
+    if (unzGetCurrentFileInfo64(hZip, &entry, NULL, 0, NULL, 0, NULL, 0) != UNZ_OK) bRet = false;
+    const bool executable = (entry.version >> 8) == 3 && ((entry.external_fa >> 16) & 0111) != 0;
+    if (fchmod(fileno(fp), executable ? 0755 : 0644) != 0) bRet = false;
+    if (fclose(fp) != 0) bRet = false;
+    return unzCloseCurrentFile(hZip) == UNZ_OK && bRet;''')
     portable_archive = WORK / 'archive-ios.cpp'
     portable_archive.write_text(archive)
     cpp_sources = [path for path in sorted(src.glob('*.cpp')) if path.name not in {
