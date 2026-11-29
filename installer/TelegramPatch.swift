@@ -16,6 +16,9 @@ enum TelegramPatch {
     }
 
     struct Catalog: Decodable {
+        let version: String?
+        let build: String?
+        let telegramVersion: String?
         let base: Asset
         let patch: Asset
     }

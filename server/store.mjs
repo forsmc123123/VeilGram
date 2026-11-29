@@ -93,8 +93,9 @@ export function createStore(filename, archiveKey) {
   const claimPush = db.prepare(`
     UPDATE push_subscriptions SET last_signal = ?
     WHERE digest = ? AND expires > ? AND last_signal <= ?
-    RETURNING device_token, expires
+    RETURNING digest, peer, device_token, expires
   `);
+  const pushDevices = db.prepare('SELECT digest, peer, device_token, expires FROM push_subscriptions WHERE peer = ? AND expires > ?');
   const clearPushSignal = db.prepare('UPDATE push_subscriptions SET last_signal = 0 WHERE digest = ? AND last_signal = ?');
   const expirePush = db.prepare('DELETE FROM push_subscriptions WHERE digest = ? AND device_token = ? AND expires = ?');
 
@@ -133,11 +134,14 @@ export function createStore(filename, archiveKey) {
     claimPush(key, now) {
       return claimPush.get(now, digest(key), now, now - 2_000);
     },
-    retryPush(key, now) {
-      clearPushSignal.run(digest(key), now);
+    pushDevices(peer, now) {
+      return pushDevices.all(peer, now);
     },
-    expirePush(key, token, expires) {
-      expirePush.run(digest(key), token, expires);
+    retryPush(entry, now) {
+      clearPushSignal.run(entry.digest, now);
+    },
+    expirePush(entry) {
+      expirePush.run(entry.digest, entry.device_token, entry.expires);
     },
     issueCode(peer, now = Date.now()) {
       pruneCodes.run(now);

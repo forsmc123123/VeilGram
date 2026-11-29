@@ -6,7 +6,24 @@ const subscription = '[a-f0-9]{64}';
 const validSubscription = new RegExp(`^${subscription}$`);
 const callback = new RegExp(`^/v1/push/notify/(${subscription})$`);
 const deviceToken = /^(?:[a-f0-9]{2}){1,256}$/;
-const payload = JSON.stringify({ aps: { alert: { title: 'VeilGram', body: 'Новое сообщение' }, sound: 'default' }, veilgram_relay: true });
+const alert = { title: 'VeilGram', body: 'Новое сообщение' };
+
+export function sessionMessageNotification(update, peer, seen, since, now = Date.now()) {
+  if (update._ !== 'updateNotificationGroup' || String(update.chat_id) === peer) return;
+  let added = false;
+  for (const item of update.added_notifications ?? []) {
+    const message = item.type?.message;
+    if (item.type?._ !== 'notificationTypeNewMessage' || message?.is_outgoing !== false ||
+        !Number.isSafeInteger(message.id) || message.chat_id !== update.chat_id ||
+        !Number.isSafeInteger(item.date) || item.date < Math.max(since, now / 1000 - 300)) continue;
+    const key = `${message.chat_id}/${message.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (seen.size > 2048) seen.delete(seen.values().next().value);
+    added = true;
+  }
+  if (added) return String(update.notification_sound_id) !== '0';
+}
 
 function createAPNs({ team, keyID, key, topic, environment }) {
   const origin = environment === 'development' ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com';
@@ -35,7 +52,7 @@ function createAPNs({ team, keyID, key, topic, environment }) {
     return active;
   }
 
-  return async (token) => new Promise((resolve, reject) => {
+  return async (token, sound = true) => new Promise((resolve, reject) => {
     const stream = session().request({
       ':method': 'POST', ':path': `/3/device/${token}`,
       authorization: authorization(), 'apns-topic': topic, 'apns-push-type': 'alert',
@@ -56,11 +73,11 @@ function createAPNs({ team, keyID, key, topic, environment }) {
       try { reason = JSON.parse(body).reason; } catch { /* Successful APNs responses have no body. */ }
       resolve({ status, reason });
     });
-    stream.end(payload);
+    stream.end(JSON.stringify({ aps: { alert, sound: sound ? 'default' : undefined }, veilgram_relay: true }));
   });
 }
 
-export function configuredPushRelay(store, env = process.env) {
+export function configuredPushRelay(store, env = process.env, listenerActive) {
   const { VEILGRAM_PUSH_PUBLIC_URL: url, VEILGRAM_APNS_TEAM_ID: team, VEILGRAM_APNS_KEY_ID: keyID,
     VEILGRAM_APNS_KEY_PATH: keyPath, VEILGRAM_APNS_TOPIC: topic, VEILGRAM_APNS_ENVIRONMENT: environment } = env;
   if (!url && !team && !keyID && !keyPath && !topic && !environment) return;
@@ -75,14 +92,23 @@ export function configuredPushRelay(store, env = process.env) {
     if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails.namedCurve !== 'prime256v1') {
       throw new Error('Invalid APNs key type');
     }
-    return createPushRelay(store, { topic, origin: publicURL.origin, send: createAPNs({ team, keyID, key, topic, environment }) });
+    return createPushRelay(store, { topic, origin: publicURL.origin, listenerActive, send: createAPNs({ team, keyID, key, topic, environment }) });
   } catch {
     console.warn('VeilGram push relay disabled. Check the APNs configuration and key path.');
   }
 }
 
-export function createPushRelay(store, { topic, origin, send, now = Date.now }) {
-  return async function handle(request, response, { reply, readBody, readBytes }) {
+export function createPushRelay(store, { topic, origin, send, now = Date.now, listenerActive = () => false }) {
+  async function deliver(entries, sound) {
+    const { status, reason } = await send(entries[0].device_token, sound);
+    if (status === 410 || reason === 'BadDeviceToken') {
+      for (const entry of entries) store.expirePush(entry);
+    } else if (status !== 200) {
+      throw new Error('APNs delivery unavailable');
+    }
+  }
+
+  async function handle(request, response, { reply, readBody, readBytes }) {
     const { method, url } = request;
     if (url === '/v1/push/devices' && ['PUT', 'DELETE'].includes(method)) {
       const bearer = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(request.headers.authorization ?? '');
@@ -111,17 +137,26 @@ export function createPushRelay(store, { topic, origin, send, now = Date.now }) 
     const time = now();
     const entry = store.claimPush(key, time);
     if (!entry) return response.writeHead(204).end();
+    if (listenerActive(entry.peer)) {
+      store.retryPush(entry, time);
+      return response.writeHead(204).end();
+    }
     try {
-      const { status, reason } = await send(entry.device_token);
-      if (status === 410 || reason === 'BadDeviceToken') store.expirePush(key, entry.device_token, entry.expires);
-      else if (status !== 200) {
-        store.retryPush(key, time);
-        return reply(response, 503, { error: 'push_delivery_unavailable' });
-      }
+      await deliver([entry], true);
       return response.writeHead(204).end();
     } catch {
-      store.retryPush(key, time);
+      store.retryPush(entry, time);
       return reply(response, 503, { error: 'push_delivery_unavailable' });
     }
+  }
+
+  handle.notifyFromSession = async (peer, sound) => {
+    if (!listenerActive(peer)) return;
+    const byToken = Map.groupBy(store.pushDevices(peer, now()), entry => entry.device_token);
+    const results = await Promise.allSettled(Array.from(byToken.values(), entries => deliver(entries, sound)));
+    if (results.some(result => result.status === 'rejected')) {
+      console.warn('APNs could not deliver a Telegram session notification to one or more devices.');
+    }
   };
+  return handle;
 }

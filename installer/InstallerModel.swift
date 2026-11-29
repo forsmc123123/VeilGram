@@ -25,8 +25,8 @@ final class InstallerModel: ObservableObject {
     @Published private(set) var profileName: String?
     @Published private(set) var canStop = false
     @Published private(set) var failed = false
-    @Published private(set) var versions: [PatchRelease] = []
-    @Published private(set) var selectedRelease = PatchRelease.latest
+    @Published private(set) var versions: [PatchRelease] = [.github]
+    @Published private(set) var selectedRelease = PatchRelease.github
     @Published private(set) var loadingVersions = false
     @Published private(set) var versionsError: String?
     @Published private(set) var storedPassword: String?
@@ -36,6 +36,7 @@ final class InstallerModel: ObservableObject {
     private let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("VeilGramInstaller", isDirectory: true)
     private static let githubDownloads = URLSession(configuration: .ephemeral, delegate: GitHubReleaseTransport(), delegateQueue: nil)
+    private static let githubCatalog = URL(string: "https://github.com/forsmc123123/VeilGram/releases/latest/download/latest.json")!
     private var base: URL?
     private var patch: URL?
     private var certificate: Data?
@@ -91,6 +92,7 @@ final class InstallerModel: ObservableObject {
         loadingVersions = true
         versionsError = nil
         defer { loadingVersions = false }
+        let github = versions.first(where: { $0.id == PatchRelease.github.id }) ?? .github
         do {
             let endpoint = try TelegramPatch.endpoint(server, path: "/patcher/versions.json")
             let (data, response) = try await URLSession.shared.data(from: endpoint)
@@ -98,7 +100,7 @@ final class InstallerModel: ObservableObject {
                 throw InstallerFailure.message("Сервер версий вернул неверный ответ.")
             }
             if http.statusCode == 404 {
-                versions = [.latest]
+                versions = [github, .latest]
                 return
             }
             guard http.statusCode == 200, data.count <= 64000 else {
@@ -106,18 +108,17 @@ final class InstallerModel: ObservableObject {
             }
             let decoded = try JSONDecoder().decode([PatchRelease].self, from: data)
             var identifiers = Set<String>()
-            versions = Array(decoded.filter { $0.valid && identifiers.insert($0.id).inserted }.prefix(7))
-            if versions.isEmpty { versionsError = "На сервере пока нет сборок VeilGram." }
+            versions = [github] + Array(decoded.filter { $0.valid && identifiers.insert($0.id).inserted }.prefix(7))
             if let selected = versions.first(where: { $0.id == selectedRelease.id }) { selectedRelease = selected }
         } catch {
-            versions = []
+            versions = [github]
             versionsError = Self.describe(error)
         }
     }
 
     func selectRelease(_ release: PatchRelease) {
-        guard !busy, release.valid else { return }
-        if release.id != selectedRelease.id { clearOutput() }
+        guard !busy, release.valid || release.id == PatchRelease.github.id else { return }
+        if release.id != selectedRelease.id || release.build != selectedRelease.build { clearOutput() }
         selectedRelease = release
     }
 
@@ -187,12 +188,27 @@ final class InstallerModel: ObservableObject {
         let patch: URL
         if download {
             let prefix = selectedRelease.prefix
-            let endpoint = try TelegramPatch.endpoint(server, path: prefix + "/latest.json")
-            let (data, response) = try await URLSession.shared.data(from: endpoint)
-            guard data.count <= 65536, response.url == endpoint, (response as? HTTPURLResponse)?.statusCode == 200 else {
-                throw InstallerFailure.message("Сервер пока не отдаёт эту сборку VeilGram.")
+            let github = selectedRelease.id == PatchRelease.github.id
+            let endpoint = github ? Self.githubCatalog : try TelegramPatch.endpoint(server, path: prefix + "/latest.json")
+            let session = github ? Self.githubDownloads : URLSession.shared
+            let request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+            let (data, response) = try await session.data(for: request)
+            guard data.count <= 65536, let final = response.url,
+                  (github ? TelegramPatch.isGitHubDownloadHost(final) : final == endpoint),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else {
+                throw InstallerFailure.message(github ? "Пакет последнего релиза GitHub недоступен." : "Сервер пока не отдаёт эту сборку VeilGram.")
             }
             let catalog = try JSONDecoder().decode(TelegramPatch.Catalog.self, from: data)
+            if github {
+                guard let source = catalog.base.downloadURL, TelegramPatch.isGitHubRelease(source, filename: "Telegram.ipa"),
+                      let package = catalog.patch.downloadURL, TelegramPatch.isGitHubRelease(package, filename: "VeilGram-patch.zip") else {
+                    throw InstallerFailure.message("В релизе отсутствуют ссылки на Telegram и пакет VeilGram.")
+                }
+                selectedRelease = PatchRelease(id: PatchRelease.github.id, version: catalog.version ?? PatchRelease.github.version,
+                                               build: catalog.build ?? "", telegramVersion: catalog.telegramVersion ?? "",
+                                               notes: PatchRelease.github.notes)
+                versions = [selectedRelease] + versions.filter { $0.id != PatchRelease.github.id }
+            }
             status = "Скачиваем Telegram…"
             base = try await fetchPatchAsset(catalog.base, filename: "Telegram.ipa", prefix: prefix, server: server)
             downloaded.append(base)
@@ -463,6 +479,7 @@ struct PatchRelease: Decodable, Identifiable {
     let notes: String
 
     static let latest = PatchRelease(id: "latest", version: "Последняя сборка", build: "", telegramVersion: "", notes: "")
+    static let github = PatchRelease(id: "github", version: "Последний релиз GitHub", build: "", telegramVersion: "", notes: "GitHub Releases")
     var valid: Bool { id == "latest" || id.range(of: #"^[0-9]{1,12}$"#, options: .regularExpression) != nil }
     var prefix: String { id == "latest" ? "/patcher" : "/patcher/versions/\(id)" }
 }

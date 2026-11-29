@@ -216,7 +216,7 @@ private struct InstallerView: View {
             }
             panel("Источник") {
                 Picker("Источник", selection: $fromFiles) {
-                    Text("Сервер").tag(false)
+                    Text("Онлайн").tag(false)
                     Text("Файлы").tag(true)
                 }
                 .pickerStyle(.segmented)

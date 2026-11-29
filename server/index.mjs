@@ -269,7 +269,16 @@ async function main() {
   const port = Number(process.env.PORT ?? process.env.SERVER_PORT ?? 8080);
   const tls = loadTLS();
   const archiveConfigured = archiveKey && process.env.TELEGRAM_API_ID && process.env.TELEGRAM_API_HASH;
-  const collector = archiveConfigured ? await import('./collector.mjs').then(({ createCollector }) => createCollector(store, dirname(database))) : undefined;
+  let collector;
+  const pushRelay = configuredPushRelay(store, process.env, peer => collector?.listensForPush(peer) === true);
+  const listenerPeer = process.env.VEILGRAM_PUSH_LISTENER_PEER;
+  if (listenerPeer && (!validPeer(listenerPeer) || !archiveConfigured || !pushRelay)) {
+    console.warn('Personal push listener unavailable. Check its Telegram user ID, session configuration and APNs settings.');
+  }
+  if (archiveConfigured) {
+    const { createCollector } = await import('./collector.mjs');
+    collector = createCollector(store, dirname(database), { listenerPeer, notify: pushRelay?.notifyFromSession });
+  }
   const registrationPeer = process.env.VEILGRAM_REGISTRATION_PEER;
   const registrationNameFile = 'registration-username';
   const registrationUsername = (process.env.VEILGRAM_REGISTRATION_USERNAME ??
@@ -290,7 +299,6 @@ async function main() {
     }
   }
   const patchDirectory = process.env.VEILGRAM_PATCH_DIRECTORY ?? join(dirname(database), 'patcher');
-  const pushRelay = configuredPushRelay(store);
   profileServer(store, bot?.username, { tls, collector, registration, patchDirectory, pushRelay }).listen(port, process.env.HOST ?? '127.0.0.1', () => {
     console.log(`Profile service listening on port ${port}.`);
   });
