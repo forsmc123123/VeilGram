@@ -2,9 +2,10 @@ import Foundation
 import CryptoKit
 import Security
 import UIKit
+import UserNotifications
 
 @MainActor
-enum PolusHostedProfiles {
+public enum PolusHostedProfiles {
     private struct Session: Codable, Hashable {
         let url: URL
         let token: String
@@ -18,6 +19,12 @@ enum PolusHostedProfiles {
 
     private struct ServerError: Decodable { let error: String }
     private struct Password: Encodable { let password: String }
+    private struct PushDevice: Encodable {
+        let key: String
+        let token: String?
+        let bundleID: String?
+    }
+    private struct PushSubscription: Decodable { let endpoint: String }
     private struct RegistrationPeer: Encodable { let peer: String }
     private struct RegistrationPoll: Encodable { let poll: String }
     private struct RegistrationChallenge: Decodable {
@@ -103,8 +110,66 @@ enum PolusHostedProfiles {
     nonisolated static func address(account: String) -> URL? { self.session(account: account)?.url }
 
     static func disconnect(account: String) {
+        if let session = self.session(account: account) {
+            Task { await self.removePushRelay(account: account, session: session) }
+        }
         UserDefaults.standard.set(true, forKey: self.registrationPreference(account: account))
         SecItemDelete(self.key(account: account) as CFDictionary)
+    }
+
+    public static func preparePushRelay(account: String, deviceToken: Data) async -> String? {
+        guard let session = self.session(account: account), let bundleID = Bundle.main.bundleIdentifier else { return nil }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        guard !Task.isCancelled else { return nil }
+        if ![.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus) {
+            await self.removePushRelay(account: account, session: session)
+            return nil
+        }
+        let defaults = UserDefaults.standard
+        let keySlot = "veilgram.push.key.\(account)"
+        let key: String
+        if let stored = defaults.string(forKey: keySlot) {
+            key = stored
+        } else {
+            key = SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
+            defaults.set(key, forKey: keySlot)
+        }
+        let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+        do {
+            let body = try JSONEncoder().encode(PushDevice(key: key, token: token, bundleID: bundleID))
+            let data = try await self.request(url: session.url, path: "v1/push/devices", method: "PUT", token: session.token,
+                                              body: body, contentType: "application/json")
+            let value = try JSONDecoder().decode(PushSubscription.self, from: data).endpoint
+            guard !Task.isCancelled, self.session(account: account) == session,
+                  let endpoint = URLComponents(string: value), endpoint.scheme == "https", endpoint.host != nil,
+                  endpoint.user == nil, endpoint.password == nil, endpoint.query == nil, endpoint.fragment == nil,
+                  endpoint.percentEncodedPath == "/v1/push/notify/\(key)" else { return nil }
+            defaults.set(value, forKey: "veilgram.push.endpoint.\(account)")
+            return value
+        } catch {
+            return nil
+        }
+    }
+
+    public static func removePushRelay(account: String) async -> String? {
+        let endpoint = UserDefaults.standard.string(forKey: "veilgram.push.endpoint.\(account)")
+        if let session = self.session(account: account) {
+            await self.removePushRelay(account: account, session: session)
+        }
+        return endpoint
+    }
+
+    private static func removePushRelay(account: String, session: Session) async {
+        let defaults = UserDefaults.standard
+        guard let key = defaults.string(forKey: "veilgram.push.key.\(account)") else { return }
+        do {
+            let body = try JSONEncoder().encode(PushDevice(key: key, token: nil, bundleID: nil))
+            _ = try await self.request(url: session.url, path: "v1/push/devices", method: "DELETE", token: session.token,
+                                       body: body, contentType: "application/json")
+            defaults.removeObject(forKey: "veilgram.push.endpoint.\(account)")
+        } catch {
+            // A later foreground pass can retry removal.
+        }
     }
 
     private static func registrationPreference(account: String) -> String {
