@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import struct
 import zipfile
@@ -69,7 +70,10 @@ def parents(paths):
     return {path[:i] for path in paths for i, character in enumerate(path) if character == '/'}
 
 
-def build(base_path, target_path, destination, notes=''):
+def build(base_path, target_path, destination, notes='', *, telegram_release=None, veilgram_release=None):
+    for tag in (telegram_release, veilgram_release):
+        if tag is not None and (tag in ('.', '..') or not re.fullmatch(r'[A-Za-z0-9._-]{1,120}', tag)):
+            raise ValueError('Use a GitHub release tag containing only letters, digits, dots, underscores and hyphens.')
     if base_path.resolve() == target_path.resolve():
         raise ValueError('Provide Telegram and VeilGram as separate IPA files.')
     destination.mkdir(parents=True, exist_ok=True)
@@ -106,8 +110,11 @@ def build(base_path, target_path, destination, notes=''):
         finally:
             temporary.unlink(missing_ok=True)
 
-    def asset(path, sha):
-        return {'path': '/patcher/' + path.name, 'size': path.stat().st_size, 'sha256': sha}
+    def asset(path, sha, repository, tag):
+        result = {'path': '/patcher/' + path.name, 'size': path.stat().st_size, 'sha256': sha}
+        if tag:
+            result['downloadURL'] = f'https://github.com/{repository}/releases/download/{tag}/{path.name}'
+        return result
 
     if base_path.resolve() != base_output.resolve():
         temporary = base_output.with_suffix('.tmp')
@@ -125,7 +132,8 @@ def build(base_path, target_path, destination, notes=''):
         'build': str(modified.get('CFBundleVersion') or ''),
         'telegramVersion': str(original.get('CFBundleShortVersionString') or ''),
         'notes': notes[:2000],
-        'base': asset(base_output, base_sha), 'patch': asset(patch, digest(patch))
+        'base': asset(base_output, base_sha, 'TelegramMessenger/Telegram-iOS', telegram_release),
+        'patch': asset(patch, digest(patch), 'forsmc123123/VeilGram', veilgram_release)
     }) + '\n', encoding='utf-8')
     temporary.replace(catalog)
     print(f'{len(changed)} changed files, {len(removed)} removals. Catalog: {catalog}')
@@ -137,5 +145,8 @@ if __name__ == '__main__':
     parser.add_argument('veilgram', type=Path)
     parser.add_argument('--output', type=Path, default=Path('out/patcher'))
     parser.add_argument('--notes', default='')
+    parser.add_argument('--telegram-release', help='Public release tag in TelegramMessenger/Telegram-iOS')
+    parser.add_argument('--veilgram-release', help='Public release tag for VeilGram-patch.zip in forsmc123123/VeilGram')
     args = parser.parse_args()
-    build(args.telegram, args.veilgram, args.output, args.notes)
+    build(args.telegram, args.veilgram, args.output, args.notes,
+          telegram_release=args.telegram_release, veilgram_release=args.veilgram_release)

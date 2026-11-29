@@ -2,6 +2,17 @@ import Combine
 import Foundation
 import UIKit
 
+private final class GitHubReleaseTransport: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let url = request.url, TelegramPatch.isGitHubDownloadHost(url) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 @MainActor
 final class InstallerModel: ObservableObject {
     @Published private(set) var busy = false
@@ -24,6 +35,7 @@ final class InstallerModel: ObservableObject {
 
     private let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("VeilGramInstaller", isDirectory: true)
+    private static let githubDownloads = URLSession(configuration: .ephemeral, delegate: GitHubReleaseTransport(), delegateQueue: nil)
     private var base: URL?
     private var patch: URL?
     private var certificate: Data?
@@ -212,10 +224,22 @@ final class InstallerModel: ObservableObject {
               asset.sha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
             throw InstallerFailure.message("Сервер вернул неверное описание файла.")
         }
-        let url = try TelegramPatch.endpoint(server, path: prefix + "/" + filename)
-        let (file, response) = try await URLSession.shared.download(from: url)
+        let url: URL
+        let transport: URLSession
+        if let source = asset.downloadURL {
+            guard TelegramPatch.isGitHubRelease(source, filename: filename) else {
+                throw InstallerFailure.message("Каталог содержит недопустимую ссылку GitHub Releases.")
+            }
+            url = source
+            transport = Self.githubDownloads
+        } else {
+            url = try TelegramPatch.endpoint(server, path: prefix + "/" + filename)
+            transport = .shared
+        }
+        let (file, response) = try await transport.download(from: url)
         do {
-            guard response.url == url, (response as? HTTPURLResponse)?.statusCode == 200 else {
+            guard let final = response.url, (response as? HTTPURLResponse)?.statusCode == 200,
+                  asset.downloadURL == nil ? final == url : TelegramPatch.isGitHubDownloadHost(final) else {
                 throw InstallerFailure.message("Сервер не отдал файл для патчера.")
             }
             try await Task.detached(priority: .userInitiated) { try TelegramPatch.verify(file, asset: asset) }.value

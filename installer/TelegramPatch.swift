@@ -12,6 +12,7 @@ enum TelegramPatch {
         let path: String
         let size: Int
         let sha256: String
+        let downloadURL: URL?
     }
 
     struct Catalog: Decodable {
@@ -87,6 +88,29 @@ enum TelegramPatch {
               try sha256(file) == asset.sha256 else {
             throw InstallerFailure.message("Размер или SHA-256 скачанного файла не совпадает.")
         }
+    }
+
+    static func isGitHubRelease(_ url: URL, filename: String) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              isGitHubDownloadHost(url), parts.host?.lowercased() == "github.com",
+              parts.query == nil else { return false }
+        let path = parts.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard path.count == 7, path[0].isEmpty, path[3] == "releases", path[4] == "download",
+              path[5] != ".", path[5] != "..", path[5].range(of: #"^[A-Za-z0-9._-]{1,120}$"#, options: .regularExpression) != nil,
+              path[6] == filename else { return false }
+        switch filename {
+        case "Telegram.ipa": return path[1] == "TelegramMessenger" && path[2] == "Telegram-iOS"
+        case "VeilGram-patch.zip": return path[1] == "forsmc123123" && path[2] == "VeilGram"
+        default: return false
+        }
+    }
+
+    static func isGitHubDownloadHost(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false), parts.scheme == "https",
+              parts.user == nil, parts.password == nil, parts.fragment == nil,
+              parts.port == nil || parts.port == 443, let host = parts.host?.lowercased() else { return false }
+        return ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+                "github-releases.githubusercontent.com"].contains(host)
     }
 
     private static func sha256(_ file: URL) throws -> String {
