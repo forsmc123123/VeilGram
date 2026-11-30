@@ -49,6 +49,7 @@ def prepare(source):
 
     apply(source, ROOT / 'patches' / 'telegram-ios.patch')
     apply(source, ROOT / 'patches' / 'push-relay-ios.patch')
+    apply(source, ROOT / 'patches' / 'background-messages-ios.patch')
     run('git', 'diff', '--check', cwd=source)
     for filename in ('PolusProfileService.swift', 'PolusProfileView.swift', 'PolusAvatarFrame.swift', 'PolusGIF.swift',
                      'PolusGifts.swift', 'PolusTelegramExchange.swift', 'PolusDeletedArchiveScreen.swift',

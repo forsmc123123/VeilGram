@@ -1,0 +1,298 @@
+diff --git a/submodules/TelegramCore/Sources/State/AccountStateManager.swift b/submodules/TelegramCore/Sources/State/AccountStateManager.swift
+index 74ca392..81bb444 100644
+--- a/submodules/TelegramCore/Sources/State/AccountStateManager.swift
++++ b/submodules/TelegramCore/Sources/State/AccountStateManager.swift
+@@ -825,11 +825,18 @@ public final class AccountStateManager {
+             self.operations.removeBarrierSubscriber(id: id)
+         }
+         
+-        public func pollStateUpdateCompletion() -> Signal<[MessageId], NoError> {
++        public func pollStateUpdateCompletion(fetchDifference: Bool = false) -> Signal<[MessageId], NoError> {
+             return Signal { [weak self] subscriber in
+                 let disposable = MetaDisposable()
+                 if let strongSelf = self {
+                     strongSelf.queue.async {
++                        if fetchDifference {
++                            if let first = strongSelf.operations.first, case .fetchDifference = first.content {
++                                // The current poll already includes pending server updates.
++                            } else {
++                                strongSelf.addOperation(.fetchDifference(strongSelf.getNextId(), AccountFinalStateEvents()), position: .last)
++                            }
++                        }
+                         let id = strongSelf.addPollCompletion({ messageIds in
+                             subscriber.putNext(messageIds)
+                             subscriber.putCompletion()
+@@ -1272,6 +1279,12 @@ public final class AccountStateManager {
+             return impl.pollStateUpdateCompletion().start(next: subscriber.putNext, error: subscriber.putError, completed: subscriber.putCompletion)
+         }
+     }
++
++    public func fetchBackgroundMessageUpdates() -> Signal<[MessageId], NoError> {
++        return self.impl.signalWith { impl, subscriber in
++            return impl.pollStateUpdateCompletion(fetchDifference: true).start(next: subscriber.putNext, error: subscriber.putError, completed: subscriber.putCompletion)
++        }
++    }
+     
+     func notifyDeletedMessages(messageIds: [MessageId]) {
+         self.impl.with { impl in
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index be5b1c4..139bfb2 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -1690,6 +1690,15 @@ private final class VeilGramIslandLabel: UIView {
+         
+         if #available(iOS 13.0, *) {
+             let cleanupTaskId = "\(baseAppBundleId).cleanup"
++            if let identifier = self.veilGramRefreshIdentifier {
++                BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
++                    guard let refresh = task as? BGAppRefreshTask else {
++                        task.setTaskCompleted(success: false)
++                        return
++                    }
++                    self.performVeilGramRefresh(refresh)
++                }
++            }
+             
+             BGTaskScheduler.shared.register(forTaskWithIdentifier: cleanupTaskId, using: DispatchQueue.main) { task in
+                 Logger.shared.log("App \(self.episodeId)", "Executing cleanup task")
+@@ -2119,7 +2128,70 @@ private final class VeilGramIslandLabel: UIView {
+         })
+     }
+ 
++    private var veilGramRefreshIdentifier: String? {
++        let identifiers = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String]
++        return identifiers?.first(where: { $0.hasSuffix(".refresh") })
++    }
++
++    @available(iOS 13.0, *)
++    private func scheduleVeilGramRefresh() {
++        guard UIApplication.shared.backgroundRefreshStatus == .available,
++              let identifier = self.veilGramRefreshIdentifier else { return }
++        BGTaskScheduler.shared.getPendingTaskRequests { requests in
++            guard !requests.contains(where: { $0.identifier == identifier }) else { return }
++            let request = BGAppRefreshTaskRequest(identifier: identifier)
++            request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
++            do {
++                try BGTaskScheduler.shared.submit(request)
++            } catch {
++                Logger.shared.log("VeilGram", "Could not schedule background message refresh: \(error)")
++            }
++        }
++    }
++
++    @available(iOS 13.0, *)
++    private func performVeilGramRefresh(_ task: BGAppRefreshTask) {
++        let work = MetaDisposable()
++        var manager: SharedWakeupManager?
++        var finished = false
++        func finish(_ success: Bool) {
++            guard !finished else { return }
++            finished = true
++            work.dispose()
++            manager?.isRefreshingVeilGramMessages = false
++            manager = nil
++            task.expirationHandler = nil
++            task.setTaskCompleted(success: success)
++        }
++        task.expirationHandler = { DispatchQueue.main.async { finish(false) } }
++        work.set((self.sharedContextPromise.get()
++        |> take(1)
++        |> deliverOnMainQueue
++        |> mapToSignal { shared -> Signal<Bool, NoError> in
++            manager = shared.wakeupManager
++            shared.wakeupManager.isRefreshingVeilGramMessages = true
++            return self.context.get()
++            |> take(1)
++            |> deliverOnMainQueue
++            |> mapToSignal { context -> Signal<Bool, NoError> in
++                guard let account = context?.context.account,
++                      VeilGramBackgroundMessages.needsLocalDelivery(for: account) else { return .single(true) }
++                self.scheduleVeilGramRefresh()
++                return account.stateManager.fetchBackgroundMessageUpdates()
++                |> take(1)
++                |> map { _ in true }
++                |> delay(1.0, queue: Queue.mainQueue())
++            }
++        }
++        |> deliverOnMainQueue).start(next: { finish($0) }))
++    }
++
+     func handleDidEnterBackground() {
++        VeilGramBackgroundMessages.didEnterBackground()
++        if #available(iOS 13.0, *), let account = self.contextValue?.context.account,
++           VeilGramBackgroundMessages.needsLocalDelivery(for: account) {
++            self.scheduleVeilGramRefresh()
++        }
+         let _ = (self.sharedContextPromise.get()
+         |> take(1)
+         |> deliverOnMainQueue).start(next: { sharedApplicationContext in
+@@ -2133,6 +2205,10 @@ private final class VeilGramIslandLabel: UIView {
+                 extendNow = false
+             }
+             sharedApplicationContext.wakeupManager.allowBackgroundTimeExtension(timeout: 2.0, extendNow: extendNow)
++            if extendNow, let account = self.contextValue?.context.account,
++               VeilGramBackgroundMessages.needsLocalDelivery(for: account) {
++                sharedApplicationContext.notificationManager.beginPollingState(account: account)
++            }
+             
+             let _ = (sharedApplicationContext.sharedContext.activeAccountContexts
+              |> take(1)
+diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
+index f4915c0..b044320 100644
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -101,6 +101,37 @@ final class UnauthorizedApplicationContext {
+     }
+ }
+ 
++enum VeilGramBackgroundMessages {
++    private static let backgroundDateKey = "veilgram.messages.enteredBackground"
++    private static func routeKey(_ route: String, _ account: Account) -> String {
++        return "veilgram.messages.\(account.id.int64).\(route)"
++    }
++
++    static func setRelayActive(_ active: Bool, for account: Account) {
++        UserDefaults.standard.set(active ? Date().timeIntervalSince1970 : 0, forKey: routeKey("relay", account))
++    }
++
++    static func receivedRemoteAlert(for account: Account) {
++        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: routeKey("alert", account))
++    }
++
++    static func needsLocalDelivery(for account: Account) -> Bool {
++        let lastConfirmation = max(UserDefaults.standard.double(forKey: routeKey("relay", account)),
++                                   UserDefaults.standard.double(forKey: routeKey("alert", account)))
++        let age = Date().timeIntervalSince1970 - lastConfirmation
++        return !(0 ..< 86400).contains(age)
++    }
++
++    static func didEnterBackground() {
++        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: backgroundDateKey)
++    }
++
++    static func earliestMessageTime(now: TimeInterval) -> TimeInterval {
++        let entered = UserDefaults.standard.double(forKey: backgroundDateKey)
++        return entered > 0 && entered <= now ? max(entered - 1, now - 86400) : now - 120
++    }
++}
++
+ final class AuthorizedApplicationContext {
+     let sharedApplicationContext: SharedApplicationContext
+     let mainWindow: Window1
+@@ -115,6 +146,7 @@ final class AuthorizedApplicationContext {
+     private var scheduledOpenExternalUrl: URL?
+         
+     private let passcodeStatusDisposable = MetaDisposable()
++    private var allowsLocalMessagePreview = false
+     private let passcodeLockDisposable = MetaDisposable()
+     private let loggedOutDisposable = MetaDisposable()
+     private let inAppNotificationSettingsDisposable = MetaDisposable()
+@@ -296,6 +328,12 @@ final class AuthorizedApplicationContext {
+             }
+         }))
+ 
++        if let appLock = context.sharedContext.appLockContext as? AppLockContextImpl {
++            self.passcodeStatusDisposable.set((appLock.isCurrentlyLocked
++            |> deliverOnMainQueue).start(next: { [weak self] locked in
++                self?.allowsLocalMessagePreview = !locked
++            }))
++        }
+         let engine = context.engine
+         self.notificationMessagesDisposable.set((context.account.stateManager.notificationMessages
+         |> mapToSignal { messageList in
+@@ -327,16 +365,16 @@ final class AuthorizedApplicationContext {
+             }
+ 
+             let application = UIApplication.shared
+-            if application.applicationState == .background && !application.isRegisteredForRemoteNotifications {
++            if application.applicationState == .background && VeilGramBackgroundMessages.needsLocalDelivery(for: context.account) {
+                 let center = UNUserNotificationCenter.current()
+                 let accountId = context.account.id.int64
+-                let timestamp = Date().timeIntervalSince1970
+-                let playSound = self?.inAppNotificationSettings?.playSounds ?? true
++                let earliestMessageTime = VeilGramBackgroundMessages.earliestMessageTime(now: Date().timeIntervalSince1970)
++                let playSound = self?.inAppNotificationSettings?.playSounds ?? InAppNotificationSettings.defaultSettings.playSounds
+                 var notifiedPeers = Set<Int64>()
+                 for (messages, _, notify, _) in messageList.reversed() {
+                     guard notify, let message = messages.first, message.flags.contains(.Incoming),
+                           message.id.namespace == Namespaces.Message.Cloud, message.id.peerId != context.account.peerId,
+-                          TimeInterval(message.timestamp) >= timestamp - 120,
++                          TimeInterval(message.timestamp) >= earliestMessageTime,
+                           !message.attributes.contains(where: {
+                               guard let info = $0 as? NotificationInfoMessageAttribute else { return false }
+                               return info.flags.contains(.muted) || info.flags.contains(.polusDeleted)
+@@ -348,7 +386,8 @@ final class AuthorizedApplicationContext {
+                     let content = UNMutableNotificationContent()
+                     let settings = context.currentContentSettings.with { $0 }
+                     let chat = message.peers[message.id.peerId].map { EnginePeer($0) }
+-                    let preview = (self?.inAppNotificationSettings ?? InAppNotificationSettings.defaultSettings).displayPreviews && !message.flags.contains(.CopyProtected)
++                    let preview = self?.allowsLocalMessagePreview == true && application.isProtectedDataAvailable
++                        && self?.inAppNotificationSettings?.displayPreviews == true && !message.flags.contains(.CopyProtected)
+                         && message.restrictionReason(platform: "ios", contentSettings: settings) == nil && chat?.restrictionText(platform: "ios", contentSettings: settings) == nil
+                     let sender = message.author.map { EnginePeer($0) } ?? chat
+                     content.title = preview ? (chat?.compactDisplayTitle ?? "VeilGram") : "VeilGram"
+diff --git a/submodules/TelegramUI/Sources/SharedAccountContext.swift b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+index b547ca0..435e386 100644
+--- a/submodules/TelegramUI/Sources/SharedAccountContext.swift
++++ b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+@@ -1975,11 +1975,15 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+             return ActionDisposable { task.cancel() }
+         }
+         return endpoint |> mapToSignal { value -> Signal<Bool, NoError> in
+-            guard let value else { return .single(false) }
++            guard let value else {
++                VeilGramBackgroundMessages.setRelayActive(false, for: account)
++                return .single(false)
++            }
+             return veilGramSimplePushSubscription(account: account, endpoint: value, enabled: enabled,
+                                                   excludeMutedChats: excludeMutedChats, nativeToken: token,
+                                                   otherAccountUserIds: otherAccountUserIds)
+             |> map { accepted in
++                VeilGramBackgroundMessages.setRelayActive(enabled && accepted, for: account)
+                 if enabled {
+                     Logger.shared.log("VeilGram push", accepted ? "Simple Push registered" : "Simple Push rejected")
+                 }
+diff --git a/submodules/TelegramUI/Sources/SharedNotificationManager.swift b/submodules/TelegramUI/Sources/SharedNotificationManager.swift
+index 7ce3502..09a6589 100644
+--- a/submodules/TelegramUI/Sources/SharedNotificationManager.swift
++++ b/submodules/TelegramUI/Sources/SharedNotificationManager.swift
+@@ -379,6 +379,9 @@ public final class SharedNotificationManager {
+                 return
+             }
+             
++            if notificationRequestId != nil, aps?["alert"] != nil {
++                VeilGramBackgroundMessages.receivedRemoteAlert(for: account)
++            }
+             if notificationRequestId != nil || shouldPollState || isCall {
+                 if !self.inForeground || !isCurrent {
+                     self.beginPollingState(account: account)
+diff --git a/submodules/TelegramUI/Sources/SharedWakeupManager.swift b/submodules/TelegramUI/Sources/SharedWakeupManager.swift
+index b7c6949..487ba2d 100644
+--- a/submodules/TelegramUI/Sources/SharedWakeupManager.swift
++++ b/submodules/TelegramUI/Sources/SharedWakeupManager.swift
+@@ -71,6 +71,9 @@ public final class SharedWakeupManager {
+     private let presentationData: () -> PresentationData?
+     
+     private var inForeground: Bool = false
++    var isRefreshingVeilGramMessages = false {
++        didSet { self.checkTasks() }
++    }
+     private var hasActiveAudioSession: Bool = false
+     private var activeExplicitExtensionTimer: SwiftSignalKit.Timer?
+     private var activeExplicitExtensionTask: UIBackgroundTaskIdentifier?
+@@ -1135,13 +1138,13 @@ public final class SharedWakeupManager {
+     private func updateAccounts(hasTasks: Bool, endTaskAfterTransactionsComplete: UIBackgroundTaskIdentifier?) {
+         let hasBackgroundLocationTask = self.accountsAndTasks.contains(where: { $0.2.backgroundLocation })
+         
+-        if self.inForeground || self.hasActiveAudioSession || self.isInBackgroundExtension || self.backgroundProcessingTaskId != nil || self.backgroundStoryProcessingTaskId != nil || hasBackgroundLocationTask || (hasTasks && self.currentExternalCompletion != nil) || self.activeExplicitExtensionTimer != nil || self.silenceAudioRenderer != nil {
++        if self.isRefreshingVeilGramMessages || self.inForeground || self.hasActiveAudioSession || self.isInBackgroundExtension || self.backgroundProcessingTaskId != nil || self.backgroundStoryProcessingTaskId != nil || hasBackgroundLocationTask || (hasTasks && self.currentExternalCompletion != nil) || self.activeExplicitExtensionTimer != nil || self.silenceAudioRenderer != nil {
+             Logger.shared.log("Wakeup", "enableBeginTransactions: true (active)")
+             
+             for (account, primary, tasks) in self.accountsAndTasks {
+                 account.postbox.setCanBeginTransactions(true)
+                 
+-                if (self.inForeground && primary) || !tasks.isEmpty || (self.activeExplicitExtensionTimer != nil && primary) {
++                if ((self.inForeground || self.isRefreshingVeilGramMessages) && primary) || !tasks.isEmpty || (self.activeExplicitExtensionTimer != nil && primary) {
+                     account.shouldBeServiceTaskMaster.set(.single(.always))
+                 } else {
+                     account.shouldBeServiceTaskMaster.set(.single(.never))
