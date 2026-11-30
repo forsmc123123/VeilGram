@@ -116,7 +116,7 @@ jobs:
           mkdir -p out/patcher
           gh release download build-26855 --repo TelegramMessenger/Telegram-iOS --pattern Telegram.ipa --dir out/patcher
           echo 'ed0681d844e662733f965ba7eb84a59ce80d5d799080f3dc44899ad0c27b21db  out/patcher/Telegram.ipa' | shasum -a 256 -c -
-          notes="Фоновые уведомления активного аккаунта, когда iOS разрешает VeilGram проверить сообщения."
+          notes="Фоновые уведомления активного аккаунта с бесшумным аудио при включённой расширенной фоновой работе."
           python3 scripts/build_patch_package.py out/patcher/Telegram.ipa out/VeilGram-unsigned.ipa \
             --output out/patcher --telegram-release build-26855 --veilgram-release "$tag" --notes "$notes"
           python3 scripts/verify_background_release.py "$number"

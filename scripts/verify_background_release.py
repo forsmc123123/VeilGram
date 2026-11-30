@@ -25,11 +25,12 @@ def verify(build_number, out):
     with ZipFile(base_path) as base, ZipFile(patch_path) as patch, ZipFile(out / 'VeilGram-unsigned.ipa') as full:
         info = plistlib.loads(full.read(APP + 'Info.plist'))
         require(info['CFBundleVersion'] == build_number, 'Unexpected IPA build')
-        require('fetch' in info['UIBackgroundModes'] and any(
+        require({'audio', 'fetch'}.issubset(info['UIBackgroundModes']) and any(
             name.endswith('.refresh') for name in info['BGTaskSchedulerPermittedIdentifiers']
         ), 'Missing iOS background refresh configuration')
         ui = full.read(APP + 'Frameworks/TelegramUIFramework.framework/TelegramUIFramework')
         require(b'veilgram.messages.enteredBackground' in ui, 'Missing background message handling')
+        require(b'UklGRqQ+AABXQVZFZm10' in ui, 'Missing background audio implementation')
         del ui
         patch_info = json.loads(patch.read(APP + MANIFEST))
         require(patch_info['baseSHA256'] == catalog['base']['sha256'], 'Incorrect base in patch manifest')

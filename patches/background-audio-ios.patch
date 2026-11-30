@@ -1,0 +1,67 @@
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -2205,6 +2205,7 @@
+                 extendNow = false
+             }
+             sharedApplicationContext.wakeupManager.allowBackgroundTimeExtension(timeout: 2.0, extendNow: extendNow)
++            sharedApplicationContext.wakeupManager.allowVeilGramMessageAudio = extendNow && UIApplication.shared.applicationState == .background
+             if extendNow, let account = self.contextValue?.context.account,
+                VeilGramBackgroundMessages.needsLocalDelivery(for: account) {
+                 sharedApplicationContext.notificationManager.beginPollingState(account: account)
+--- a/submodules/TelegramUI/Sources/SharedWakeupManager.swift
++++ b/submodules/TelegramUI/Sources/SharedWakeupManager.swift
+@@ -71,6 +71,10 @@
+     private let presentationData: () -> PresentationData?
+     
+     private var inForeground: Bool = false
++    private let messageAudio = VeilGramBackgroundAudio()
++    var allowVeilGramMessageAudio = false {
++        didSet { self.checkTasks() }
++    }
+     var isRefreshingVeilGramMessages = false {
+         didSet { self.checkTasks() }
+     }
+@@ -146,6 +150,7 @@
+             self.enableBackgroundTasks = isEnabled
+         })
+         
++        self.messageAudio.onSessionChanged = { [weak self] in self?.checkTasks() }
+         self.inForegroundDisposable = (inForeground
+         |> deliverOnMainQueue).startStrict(next: { [weak self] value in
+             guard let strongSelf = self else {
+@@ -153,6 +158,7 @@
+             }
+             strongSelf.inForeground = value
+             if value {
++                strongSelf.allowVeilGramMessageAudio = false
+                 strongSelf.activeExplicitExtensionTimer?.invalidate()
+                 strongSelf.activeExplicitExtensionTimer = nil
+                 if let activeExplicitExtensionTask = strongSelf.activeExplicitExtensionTask {
+@@ -1100,6 +1106,10 @@
+             }
+         }
+         
++        let needsMessageAudio = self.allowVeilGramMessageAudio && !self.inForeground
++            && !ProcessInfo.processInfo.isLowPowerModeEnabled
++            && self.accountsAndTasks.contains(where: { $0.1 && VeilGramBackgroundMessages.needsLocalDelivery(for: $0.0) })
++        self.messageAudio.update(enabled: needsMessageAudio, otherAudioActive: self.hasActiveAudioSession || hasActiveCalls)
+         self.updateAccounts(hasTasks: hasTasksForBackgroundExtension, endTaskAfterTransactionsComplete: endTaskAfterTransactionsComplete)
+         
+         /*if !self.inForeground && pendingMessageCount != 0 && !self.hasActiveAudioSession {
+@@ -1138,13 +1148,14 @@
+     private func updateAccounts(hasTasks: Bool, endTaskAfterTransactionsComplete: UIBackgroundTaskIdentifier?) {
+         let hasBackgroundLocationTask = self.accountsAndTasks.contains(where: { $0.2.backgroundLocation })
+         
+-        if self.isRefreshingVeilGramMessages || self.inForeground || self.hasActiveAudioSession || self.isInBackgroundExtension || self.backgroundProcessingTaskId != nil || self.backgroundStoryProcessingTaskId != nil || hasBackgroundLocationTask || (hasTasks && self.currentExternalCompletion != nil) || self.activeExplicitExtensionTimer != nil || self.silenceAudioRenderer != nil {
++        let receiveMessages = self.allowVeilGramMessageAudio && (self.messageAudio.isPlaying || self.hasActiveAudioSession)
++        if receiveMessages || self.isRefreshingVeilGramMessages || self.inForeground || self.hasActiveAudioSession || self.isInBackgroundExtension || self.backgroundProcessingTaskId != nil || self.backgroundStoryProcessingTaskId != nil || hasBackgroundLocationTask || (hasTasks && self.currentExternalCompletion != nil) || self.activeExplicitExtensionTimer != nil || self.silenceAudioRenderer != nil {
+             Logger.shared.log("Wakeup", "enableBeginTransactions: true (active)")
+             
+             for (account, primary, tasks) in self.accountsAndTasks {
+                 account.postbox.setCanBeginTransactions(true)
+                 
+-                if ((self.inForeground || self.isRefreshingVeilGramMessages) && primary) || !tasks.isEmpty || (self.activeExplicitExtensionTimer != nil && primary) {
++                if ((self.inForeground || self.isRefreshingVeilGramMessages || receiveMessages) && primary) || !tasks.isEmpty || (self.activeExplicitExtensionTimer != nil && primary) {
+                     account.shouldBeServiceTaskMaster.set(.single(.always))
+                 } else {
+                     account.shouldBeServiceTaskMaster.set(.single(.never))
