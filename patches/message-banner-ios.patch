@@ -1,0 +1,63 @@
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -318,12 +318,11 @@
+         
+         self.inAppNotificationSettingsDisposable.set(((context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.inAppNotificationSettings])) |> deliverOnMainQueue).start(next: { [weak self] sharedData in
+             if let strongSelf = self {
+-                if let settings = sharedData.entries[ApplicationSpecificSharedDataKeys.inAppNotificationSettings]?.get(InAppNotificationSettings.self) {
+-                    let previousSettings = strongSelf.inAppNotificationSettings
+-                    strongSelf.inAppNotificationSettings = settings
+-                    if let previousSettings = previousSettings, previousSettings.displayNameOnLockscreen != settings.displayNameOnLockscreen {
+-                        reinitializedNotificationSettings()
+-                    }
++                let settings = sharedData.entries[ApplicationSpecificSharedDataKeys.inAppNotificationSettings]?.get(InAppNotificationSettings.self) ?? InAppNotificationSettings.defaultSettings
++                let previousSettings = strongSelf.inAppNotificationSettings
++                strongSelf.inAppNotificationSettings = settings
++                if let previousSettings, previousSettings.displayNameOnLockscreen != settings.displayNameOnLockscreen {
++                    reinitializedNotificationSettings()
+                 }
+             }
+         }))
+@@ -386,15 +385,15 @@
+                     let content = UNMutableNotificationContent()
+                     let settings = context.currentContentSettings.with { $0 }
+                     let chat = message.peers[message.id.peerId].map { EnginePeer($0) }
+-                    let preview = self?.allowsLocalMessagePreview == true && application.isProtectedDataAvailable
++                    let namesAllowed = application.isProtectedDataAvailable || self?.inAppNotificationSettings?.displayNameOnLockscreen == true
++                    let preview = self?.allowsLocalMessagePreview == true && namesAllowed
+                         && self?.inAppNotificationSettings?.displayPreviews == true && !message.flags.contains(.CopyProtected)
+                         && message.restrictionReason(platform: "ios", contentSettings: settings) == nil && chat?.restrictionText(platform: "ios", contentSettings: settings) == nil
+                     let sender = message.author.map { EnginePeer($0) } ?? chat
+-                    content.title = preview ? (chat?.compactDisplayTitle ?? "VeilGram") : "VeilGram"
++                    let groupName = sender?.id != message.id.peerId ? chat?.compactDisplayTitle : nil
++                    let senderName = sender?.compactDisplayTitle ?? "VeilGram"
++                    content.title = preview ? (groupName.map { "\(senderName) → \($0)" } ?? senderName) : "VeilGram"
+                     let text = message.text.isEmpty ? "Вложение" : String(message.text.prefix(1024))
+-                    if preview, let sender, sender.id != message.id.peerId {
+-                        content.subtitle = sender.compactDisplayTitle
+-                    }
+                     content.body = preview ? text : "Новое сообщение"
+                     content.threadIdentifier = "\(accountId):\(peerId)"
+                     content.categoryIdentifier = "c"
+@@ -410,16 +409,17 @@
+                     var deliveredContent: UNNotificationContent = content
+                     if preview, let sender {
+                         var avatar: INImage?
+-                        if let resource = sender._asPeer().profileImageRepresentations.first?.resource,
+-                           let path = context.account.postbox.mediaBox.completedResourcePath(resource),
+-                           let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
++                        for representation in sender._asPeer().profileImageRepresentations {
++                            guard let path = context.account.postbox.mediaBox.completedResourcePath(representation.resource),
++                                  let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty else { continue }
+                             avatar = INImage(imageData: data)
++                            break
+                         }
+                         let person = INPerson(personHandle: INPersonHandle(value: String(sender.id.toInt64()), type: .unknown),
+                             nameComponents: nil, displayName: sender.compactDisplayTitle, image: avatar,
+                             contactIdentifier: nil, customIdentifier: String(sender.id.toInt64()), isMe: false, suggestionType: .none)
+                         let intent = INSendMessageIntent(recipients: nil, outgoingMessageType: .outgoingMessageText,
+-                            content: content.body, speakableGroupName: sender.id == message.id.peerId ? nil : INSpeakableString(spokenPhrase: content.title),
++                            content: content.body, speakableGroupName: groupName.map { INSpeakableString(spokenPhrase: $0) },
+                             conversationIdentifier: content.threadIdentifier, serviceName: nil, sender: person, attachments: nil)
+                         if let avatar { intent.setImage(avatar, forParameterNamed: \.sender) }
+                         let interaction = INInteraction(intent: intent, response: nil)

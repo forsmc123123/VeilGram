@@ -87,6 +87,10 @@ enum InstallerPackage {
            apsEnvironment == "development" || apsEnvironment == "production" {
             signingRights["aps-environment"] = apsEnvironment
         }
+        let communicationNotifications = "com.apple.developer.usernotifications.communication"
+        if entitlements[communicationNotifications] as? Bool == true {
+            signingRights[communicationNotifications] = true
+        }
         if let groups = entitlements["keychain-access-groups"] as? [String],
            groups.contains(where: { $0 == signedID || ($0.hasSuffix("*") && signedID.hasPrefix(String($0.dropLast()))) }) {
             signingRights["keychain-access-groups"] = [signedID]

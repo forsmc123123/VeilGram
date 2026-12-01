@@ -51,6 +51,7 @@ def prepare(source):
     apply(source, ROOT / 'patches' / 'push-relay-ios.patch')
     apply(source, ROOT / 'patches' / 'background-messages-ios.patch')
     apply(source, ROOT / 'patches' / 'background-audio-ios.patch')
+    apply(source, ROOT / 'patches' / 'message-banner-ios.patch')
     shutil.copyfile(ROOT / 'ios' / 'VeilGramBackgroundAudio.swift',
                     source / 'submodules/TelegramUI/Sources/VeilGramBackgroundAudio.swift')
     run('git', 'diff', '--check', cwd=source)
