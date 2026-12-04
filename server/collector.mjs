@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { telegramClient } from './telegram-client.mjs';
+import { sessionMessageNotification } from './push-relay.mjs';
 
 const textContent = new Set([
   'messageText', 'messagePhoto', 'messageVideo', 'messageDocument', 'messageAnimation', 'messageAudio', 'messageVoiceNote'
@@ -17,7 +18,7 @@ function isOrdinaryChat(chat, peer) {
       type._ === 'chatTypeBasicGroup' || (type._ === 'chatTypeSupergroup' && !type.is_channel));
 }
 
-export function createCollector(store, dataDirectory) {
+export function createCollector(store, dataDirectory, { listenerPeer, notify } = {}) {
   const clients = new Map();
   const cleanup = setInterval(() => store.expireStaged(), 60 * 60 * 1000);
   cleanup.unref();
@@ -69,6 +70,16 @@ export function createCollector(store, dataDirectory) {
           entry.state = 'connected';
           entry.qr = undefined;
           store.setArchiveEnabled(peer, true);
+          if (peer === listenerPeer && notify) {
+            try {
+              await entry.client.invoke({ _: 'setOption', name: 'notification_group_count_max',
+                value: { _: 'optionValueInteger', value: 25 } });
+              entry.listenSince = Math.floor(Date.now() / 1000);
+              entry.seenNotifications = new Set();
+            } catch {
+              console.warn('Could not enable TDLib message notifications for the configured account.');
+            }
+          }
           break;
         }
         case 'authorizationStateClosing':
@@ -81,7 +92,18 @@ export function createCollector(store, dataDirectory) {
       }
       return;
     }
+    if (update._ === 'updateConnectionState') {
+      entry.connected = update.state?._ === 'connectionStateReady';
+      return;
+    }
     if (!entry.active) return;
+    if (update._ === 'updateNotificationGroup') {
+      if (entry.connected && entry.seenNotifications) {
+        const sound = sessionMessageNotification(update, peer, entry.seenNotifications, entry.listenSince);
+        if (sound !== undefined) await notify(peer, sound);
+      }
+      return;
+    }
     const chatId = String(update.chat_id);
     if (update._ === 'updateDeleteMessages' && update.is_permanent && !update.from_cache) {
       store.archiveDeletions(peer, chatId, update.message_ids.map(String));
@@ -129,6 +151,10 @@ export function createCollector(store, dataDirectory) {
   for (const peer of store.archiveAccounts()) connect(peer);
   return {
     connect,
+    listensForPush(peer) {
+      const entry = clients.get(peer);
+      return peer === listenerPeer && !!(entry?.active && entry.connected && entry.seenNotifications);
+    },
     status(peer) {
       const entry = clients.get(peer);
       if (!entry || entry.stopping) return { state: 'disconnected' };

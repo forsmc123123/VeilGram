@@ -31,6 +31,11 @@ export function createStore(filename, archiveKey) {
       PRIMARY KEY (peer, chat, message)
     );
     CREATE INDEX IF NOT EXISTS archive_message_order ON archive_messages (peer, deleted, received);
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      digest TEXT PRIMARY KEY, peer TEXT NOT NULL, device_token TEXT NOT NULL,
+      expires INTEGER NOT NULL, last_signal INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS push_owner ON push_subscriptions (peer, expires);
   `);
 
   const getCode = db.prepare('SELECT * FROM codes WHERE peer = ?');
@@ -76,6 +81,23 @@ export function createStore(filename, archiveKey) {
   const readDeleted = db.prepare('SELECT chat, message, payload FROM archive_messages WHERE peer = ? AND deleted IS NOT NULL ORDER BY deleted DESC, rowid DESC');
   const pruneCodes = db.prepare('DELETE FROM codes WHERE expires <= ?');
   const pruneSessions = db.prepare('DELETE FROM sessions WHERE expires <= ?');
+  const prunePush = db.prepare('DELETE FROM push_subscriptions WHERE expires <= ?');
+  const putPush = db.prepare(`
+    INSERT INTO push_subscriptions (digest, peer, device_token, expires)
+    SELECT ?, ?, ?, ? WHERE ? IN (SELECT digest FROM push_subscriptions WHERE peer = ?)
+      OR (SELECT count(*) FROM push_subscriptions WHERE peer = ?) < 16
+    ON CONFLICT (digest) DO UPDATE SET device_token = excluded.device_token, expires = excluded.expires
+    WHERE peer = excluded.peer
+  `);
+  const deletePush = db.prepare('DELETE FROM push_subscriptions WHERE digest = ? AND peer = ?');
+  const claimPush = db.prepare(`
+    UPDATE push_subscriptions SET last_signal = ?
+    WHERE digest = ? AND expires > ? AND last_signal <= ?
+    RETURNING digest, peer, device_token, expires
+  `);
+  const pushDevices = db.prepare('SELECT digest, peer, device_token, expires FROM push_subscriptions WHERE peer = ? AND expires > ?');
+  const clearPushSignal = db.prepare('UPDATE push_subscriptions SET last_signal = 0 WHERE digest = ? AND last_signal = ?');
+  const expirePush = db.prepare('DELETE FROM push_subscriptions WHERE digest = ? AND device_token = ? AND expires = ?');
 
   function issueSession(peer, now) {
     const token = randomBytes(32).toString('base64url');
@@ -102,6 +124,25 @@ export function createStore(filename, archiveKey) {
   }
 
   return {
+    registerPush(peer, key, token, now) {
+      prunePush.run(now);
+      return putPush.run(digest(key), peer, token, now + 7 * 24 * 60 * minute, digest(key), peer, peer).changes > 0;
+    },
+    removePush(peer, key) {
+      deletePush.run(digest(key), peer);
+    },
+    claimPush(key, now) {
+      return claimPush.get(now, digest(key), now, now - 2_000);
+    },
+    pushDevices(peer, now) {
+      return pushDevices.all(peer, now);
+    },
+    retryPush(entry, now) {
+      clearPushSignal.run(entry.digest, now);
+    },
+    expirePush(entry) {
+      expirePush.run(entry.digest, entry.device_token, entry.expires);
+    },
     issueCode(peer, now = Date.now()) {
       pruneCodes.run(now);
       const previous = getCode.get(peer);

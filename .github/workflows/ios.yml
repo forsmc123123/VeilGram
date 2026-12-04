@@ -2,25 +2,54 @@ name: Build VeilGram for iPhone
 
 on:
   workflow_dispatch:
+    inputs:
+      installer_only:
+        description: Build only VeilGram Installer, without rebuilding Telegram-iOS
+        type: boolean
+        default: false
+      draft_release:
+        description: Create a draft release with VeilGram and its installer
+        type: boolean
+        default: false
+      publish_patcher_release:
+        description: Publish the verified full app and its on-device patch as the latest release
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.installer_only && 'macos-15-intel' || 'xcode-27' }}
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Select Xcode 27.1
+        if: ${{ !inputs.installer_only }}
         run: |
           sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer
           xcodebuild -version
-          xcodebuild -downloadComponent MetalToolchain
+      - name: Build VeilGram Installer
+        env:
+          VEILGRAM_INSTALL_MANIFEST_URL: ${{ vars.VEILGRAM_INSTALL_MANIFEST_URL }}
+        run: python3 -u scripts/build_installer.py --build-number "$GITHUB_RUN_NUMBER"
+      - name: Upload VeilGram Installer
+        id: upload_installer
+        uses: actions/upload-artifact@v7
+        continue-on-error: ${{ !inputs.installer_only }}
+        with:
+          name: VeilGramInstaller-unsigned
+          path: out/VeilGramInstaller-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: Prepare Bazel's restricted tool path
+        if: ${{ !inputs.installer_only }}
         run: |
+          xcodebuild -downloadComponent MetalToolchain
           command -v ccache >/dev/null || brew install ccache
           sudo mkdir -p /usr/local/bin
           if ! env PATH=/bin:/usr/bin:/usr/local/bin ccache --version >/dev/null 2>&1; then
@@ -30,6 +59,7 @@ jobs:
             sudo ln -s /usr/sbin/sysctl /usr/local/bin/sysctl
           fi
       - name: Check VeilGram exchange packets
+        if: ${{ !inputs.installer_only }}
         run: |
           mkdir -p .build/iphoneos
           swiftc -frontend -parse ios/*.swift
@@ -45,6 +75,7 @@ jobs:
           xcrun --sdk iphoneos swiftc -typecheck -warnings-as-errors -target arm64-apple-ios15.0 \
             -sdk "$sdk" -I .build/iphoneos ios/PolusProfileService.swift ios/PolusGIF.swift ios/PolusAvatarFrame.swift ios/PolusHostedProfiles.swift scripts/check_profile_packets.swift
       - name: Compile and package for sideloading
+        if: ${{ !inputs.installer_only }}
         env:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
@@ -53,6 +84,7 @@ jobs:
           VEILGRAM_CERTIFICATE_SHA256: ${{ vars.VEILGRAM_CERTIFICATE_SHA256 }}
         run: python3 -u scripts/build_ios.py ipa --build-number "$((100000 + GITHUB_RUN_NUMBER))"
       - name: Upload IPA
+        if: ${{ !inputs.installer_only }}
         id: upload_ipa
         uses: actions/upload-artifact@v7
         continue-on-error: true
@@ -62,13 +94,34 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
-      - name: Save IPA to a draft release if artifact upload fails
-        if: steps.upload_ipa.outcome == 'failure'
+      - name: Save both IPAs to a draft release
+        if: ${{ !inputs.installer_only && (inputs.draft_release || steps.upload_ipa.outcome == 'failure' || steps.upload_installer.outcome == 'failure') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           release_url="$(gh release create "ipa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            out/VeilGram-unsigned.ipa --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            out/VeilGram-unsigned.ipa out/VeilGramInstaller-unsigned.ipa \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --draft --title "VeilGram iPhone build #${GITHUB_RUN_NUMBER}" \
             --notes "IPA from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")"
-          printf '[Download the IPA from the draft release](%s)\n' "$release_url" >> "$GITHUB_STEP_SUMMARY"
+          printf '[VeilGram and Installer draft release](%s)\n' "$release_url" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish VeilGram and the iPhone patch
+        if: ${{ !inputs.installer_only && inputs.publish_patcher_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          number="$((100000 + GITHUB_RUN_NUMBER))"
+          tag="veilgram-$number"
+          mkdir -p out/patcher
+          gh release download build-26855 --repo TelegramMessenger/Telegram-iOS --pattern Telegram.ipa --dir out/patcher
+          echo 'ed0681d844e662733f965ba7eb84a59ce80d5d799080f3dc44899ad0c27b21db  out/patcher/Telegram.ipa' | shasum -a 256 -c -
+          notes="Для сообщений из групп в баннере видны отправитель, название чата и текст. Патчер сохраняет право на уведомления с аватаркой, если оно доступно в профиле подписи."
+          python3 scripts/build_patch_package.py out/patcher/Telegram.ipa out/VeilGram-unsigned.ipa \
+            --output out/patcher --telegram-release build-26855 --veilgram-release "$tag" --notes "$notes"
+          python3 scripts/verify_background_release.py "$number"
+          cp out/VeilGramInstaller-unsigned.ipa out/VeilGramPatcher-unsigned.ipa
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "VeilGram $number" --notes "$notes" \
+            out/VeilGram-unsigned.ipa out/VeilGramPatcher-unsigned.ipa out/patcher/latest.json out/patcher/VeilGram-patch.zip
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

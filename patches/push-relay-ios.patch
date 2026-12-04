@@ -1,0 +1,149 @@
+--- a/submodules/TelegramCore/Sources/TelegramEngine/AccountData/RegisterNotificationToken.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/AccountData/RegisterNotificationToken.swift
+@@ -54,3 +54,31 @@
+         }
+     }
+ }
++
++public func veilGramSimplePushSubscription(
++    account: Account, endpoint: String, enabled: Bool, excludeMutedChats: Bool,
++    nativeToken: Data, otherAccountUserIds: [Int64]
++) -> Signal<Bool, NoError> {
++    if !enabled {
++        return account.network.request(Api.functions.account.unregisterDevice(tokenType: 4, token: endpoint, otherUids: []))
++        |> map { _ in true }
++        |> `catch` { _ in .single(false) }
++    }
++    let flags: Int32 = excludeMutedChats ? 1 : 0
++    return account.network.request(Api.functions.account.registerDevice(
++        flags: flags, tokenType: 4, token: endpoint, appSandbox: .boolFalse, secret: Buffer(data: Data()), otherUids: []
++    ))
++    |> map { result -> Bool in
++        if case .boolTrue = result { return true }
++        return false
++    }
++    |> `catch` { _ in .single(false) }
++    |> mapToSignal { registered -> Signal<Bool, NoError> in
++        guard registered else { return .single(false) }
++        return account.network.request(Api.functions.account.unregisterDevice(
++            tokenType: 1, token: hexString(nativeToken), otherUids: otherAccountUserIds
++        ))
++        |> map { _ in true }
++        |> `catch` { _ in .single(true) }
++    }
++}
+--- a/submodules/TelegramUI/Sources/SharedAccountContext.swift
++++ b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+@@ -1831,7 +1831,10 @@
+             return true
+         })
+         
+-        let updatedApsToken = self.apsNotificationToken |> distinctUntilChanged(isEqual: { $0 == $1 })
++        let foreground = Signal<Void, NoError>.single(()) |> then(self.applicationBindings.applicationInForeground
++        |> filter { $0 } |> map { _ in () })
++        let updatedApsToken = combineLatest(self.apsNotificationToken |> distinctUntilChanged(isEqual: { $0 == $1 }), foreground)
++        |> map { token, _ in token }
+         self.registeredNotificationTokensDisposable.set((combineLatest(
+             queue: .mainQueue(),
+             settings,
+@@ -1866,13 +1869,18 @@
+             for (_, account, _) in activeAccounts {
+                 let appliedAps: Signal<Bool, NoError>
+                 let appliedVoip: Signal<Never, NoError>
++                let nativeOtherUserIds = (account.account.testingEnvironment ? allTestingUserIds : allProductionUserIds)
++                    .filter { $0 != account.account.peerId.id }
+                 
+                 if !activeProductionUserIds.contains(account.account.peerId.id) && !activeTestingUserIds.contains(account.account.peerId.id) {
+                     if let apsNotificationToken {
+-                        appliedAps = account.engine.accountData.unregisterNotificationToken(token: apsNotificationToken, type: .aps(encrypt: false), otherAccountUserIds: (account.account.testingEnvironment ? allTestingUserIds : allProductionUserIds).filter({ $0 != account.account.peerId.id }))
++                        let native: Signal<Bool, NoError> = account.engine.accountData.unregisterNotificationToken(token: apsNotificationToken, type: .aps(encrypt: false), otherAccountUserIds: nativeOtherUserIds)
+                         |> map { _ -> Bool in
+                         }
+                         |> then(.single(true))
++                        appliedAps = self.veilGramRelayRegistration(account: account.account, token: apsNotificationToken,
++                                                                  enabled: false, excludeMutedChats: true, otherAccountUserIds: nativeOtherUserIds.map { $0._internalGetInt64Value() })
++                        |> mapToSignal { (_: Bool) -> Signal<Bool, NoError> in native }
+                     } else {
+                         appliedAps = .single(true)
+                     }
+@@ -1887,7 +1895,12 @@
+                     }
+                 } else {
+                     if let apsNotificationToken {
+-                        appliedAps = account.engine.accountData.registerNotificationToken(token: apsNotificationToken, type: .aps(encrypt: true), sandbox: sandbox, otherAccountUserIds: (account.account.testingEnvironment ? activeTestingUserIds : activeProductionUserIds).filter({ $0 != account.account.peerId.id }), excludeMutedChats: !settings.includeMuted)
++                        let otherUserIds = (account.account.testingEnvironment ? activeTestingUserIds : activeProductionUserIds)
++                            .filter { $0 != account.account.peerId.id }
++                        let native = account.engine.accountData.registerNotificationToken(token: apsNotificationToken, type: .aps(encrypt: true), sandbox: sandbox, otherAccountUserIds: otherUserIds, excludeMutedChats: !settings.includeMuted)
++                        appliedAps = self.veilGramRelayRegistration(account: account.account, token: apsNotificationToken,
++                                                                  enabled: true, excludeMutedChats: !settings.includeMuted, otherAccountUserIds: otherUserIds.map { $0._internalGetInt64Value() })
++                        |> mapToSignal { accepted in accepted ? .single(true) : native }
+                     } else {
+                         appliedAps = .single(true)
+                     }
+@@ -1941,6 +1954,40 @@
+         }))
+     }
+     
++    private func veilGramRelayRegistration(
++        account: Account, token: Data, enabled: Bool, excludeMutedChats: Bool, otherAccountUserIds: [Int64]
++    ) -> Signal<Bool, NoError> {
++        guard !account.testingEnvironment else { return .single(false) }
++        let owner = String(account.peerId.id._internalGetInt64Value())
++        let endpoint = Signal<String?, NoError> { subscriber in
++            let task = Task { @MainActor in
++                let value: String?
++                if enabled {
++                    value = await PolusHostedProfiles.preparePushRelay(account: owner, deviceToken: token)
++                } else {
++                    value = await PolusHostedProfiles.removePushRelay(account: owner)
++                }
++                if !Task.isCancelled {
++                    subscriber.putNext(value)
++                    subscriber.putCompletion()
++                }
++            }
++            return ActionDisposable { task.cancel() }
++        }
++        return endpoint |> mapToSignal { value -> Signal<Bool, NoError> in
++            guard let value else { return .single(false) }
++            return veilGramSimplePushSubscription(account: account, endpoint: value, enabled: enabled,
++                                                  excludeMutedChats: excludeMutedChats, nativeToken: token,
++                                                  otherAccountUserIds: otherAccountUserIds)
++            |> map { accepted in
++                if enabled {
++                    Logger.shared.log("VeilGram push", accepted ? "Simple Push registered" : "Simple Push rejected")
++                }
++                return accepted
++            }
++        }
++    }
++
+     public func beginNewAuth(testingEnvironment: Bool) {
+         let _ = self.accountManager.transaction({ transaction -> Void in
+             let _ = transaction.createAuth([.environment(AccountEnvironmentAttribute(environment: testingEnvironment ? .test : .production))])
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -1544,6 +1544,12 @@
+         }
+ 
+         self.logoutDisposable.set(logoutDataSignal.start(next: { accountManager, loggedOutAccountPeerIds in
++            let loggedOutPeers = loggedOutAccountPeerIds.map { String($0.id._internalGetInt64Value()) }
++            Task { @MainActor in
++                for peer in loggedOutPeers {
++                    _ = await PolusHostedProfiles.removePushRelay(account: peer)
++                }
++            }
+             let _ = (updateIntentsSettingsInteractively(accountManager: accountManager) { current in
+                 var updated = current
+                 for peerId in loggedOutAccountPeerIds {
+@@ -3280,6 +3286,10 @@
+     
+     @available(iOS 10.0, *)
+     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
++        if notification.request.content.userInfo["veilgram_relay"] as? Bool == true {
++            completionHandler([])
++            return
++        }
+         if notification.request.content.userInfo[CallUnlockVideoNotificationState.userInfoKey] != nil {
+             completionHandler([])
+             return

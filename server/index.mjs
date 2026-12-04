@@ -2,12 +2,16 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createSecureServer } from 'node:https';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createStore } from './store.mjs';
 import { createRegistration } from './registration.mjs';
+import { serveInstallManifest } from './install-manifest.mjs';
+import { servePatchPackage } from './patch-packages.mjs';
+import { loadTLS, TLSConfigurationError } from './tls-config.mjs';
+import { configuredPushRelay } from './push-relay.mjs';
 
 const catalog = JSON.parse(readFileSync(new URL('./catalog.json', import.meta.url), 'utf8'));
 const bannerIds = new Set(catalog.banners.map(({ id }) => id));
@@ -76,11 +80,17 @@ function validAppearance(packet) {
   return createHash('sha256').update(kind).update(bytes).digest('hex') === id;
 }
 
-export function profileServer(store, botUsername, { tls, collector, registration } = {}) {
+export function profileServer(store, botUsername, { tls, collector, registration, patchDirectory, pushRelay } = {}) {
   const options = { requestTimeout: 15_000, headersTimeout: 5_000 };
   const handle = async (request, response) => {
     const { method, url } = request;
     try {
+      if (url.startsWith('/install/') && serveInstallManifest(request, response)) return;
+      if (url.startsWith('/patcher/') && await servePatchPackage(request, response, patchDirectory)) return;
+      if (url.startsWith('/v1/push/')) {
+        if (!pushRelay) return reply(response, 503, { error: 'push_relay_disabled' });
+        return await pushRelay(request, response, { reply, readBody, readBytes });
+      }
       if (method === 'GET' && url === '/health') {
         return reply(response, 200, {
           service: 'veilgram', bot: Boolean(botUsername), profileMetadata: true,
@@ -257,11 +267,18 @@ async function main() {
   const bot = token ? await telegram(token, 'getMe') : undefined;
   if (token && !bot?.username) throw new Error('Bot username is unavailable.');
   const port = Number(process.env.PORT ?? process.env.SERVER_PORT ?? 8080);
-  const tls = process.env.TLS_CERT && process.env.TLS_KEY
-    ? { cert: readFileSync(process.env.TLS_CERT), key: readFileSync(process.env.TLS_KEY) }
-    : undefined;
+  const tls = loadTLS();
   const archiveConfigured = archiveKey && process.env.TELEGRAM_API_ID && process.env.TELEGRAM_API_HASH;
-  const collector = archiveConfigured ? await import('./collector.mjs').then(({ createCollector }) => createCollector(store, dirname(database))) : undefined;
+  let collector;
+  const pushRelay = configuredPushRelay(store, process.env, peer => collector?.listensForPush(peer) === true);
+  const listenerPeer = process.env.VEILGRAM_PUSH_LISTENER_PEER;
+  if (listenerPeer && (!validPeer(listenerPeer) || !archiveConfigured || !pushRelay)) {
+    console.warn('Personal push listener unavailable. Check its Telegram user ID, session configuration and APNs settings.');
+  }
+  if (archiveConfigured) {
+    const { createCollector } = await import('./collector.mjs');
+    collector = createCollector(store, dirname(database), { listenerPeer, notify: pushRelay?.notifyFromSession });
+  }
   const registrationPeer = process.env.VEILGRAM_REGISTRATION_PEER;
   const registrationNameFile = 'registration-username';
   const registrationUsername = (process.env.VEILGRAM_REGISTRATION_USERNAME ??
@@ -281,7 +298,8 @@ async function main() {
       console.error('Could not configure automatic registration. Check the service username and Telegram API configuration.');
     }
   }
-  profileServer(store, bot?.username, { tls, collector, registration }).listen(port, process.env.HOST ?? '127.0.0.1', () => {
+  const patchDirectory = process.env.VEILGRAM_PATCH_DIRECTORY ?? join(dirname(database), 'patcher');
+  profileServer(store, bot?.username, { tls, collector, registration, patchDirectory, pushRelay }).listen(port, process.env.HOST ?? '127.0.0.1', () => {
     console.log(`Profile service listening on port ${port}.`);
   });
   const consoleInput = createInterface({ input: process.stdin, terminal: false });
@@ -310,7 +328,11 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().catch((error) => {
-    console.error(process.argv[2] ? error.message : 'Could not start the profile service. Check the database path and optional bot configuration.');
+    if (process.argv[2] || error instanceof TLSConfigurationError) console.error(error.message);
+    else {
+      const code = typeof error.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? ` (${error.code})` : '';
+      console.error(`Could not start the profile service${code}. Check the database path and optional bot configuration.`);
+    }
     process.exitCode = 1;
   });
 }
